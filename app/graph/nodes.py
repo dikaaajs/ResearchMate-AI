@@ -2,7 +2,7 @@
 
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-from app.config import GOOGLE_API_KEY, GOOGLE_MODEL, MAX_RESEARCH_RETRIES
+from app.config import GOOGLE_API_KEY, GOOGLE_MODEL
 from app.graph.state import ResearchState
 from app.tools.document_retrieval import document_retrieval_tool
 from app.tools.web_search import web_search_tool
@@ -15,7 +15,7 @@ def _model() -> ChatGoogleGenerativeAI:
 
 
 def planner_node(state: ResearchState) -> dict:
-    """Turn the user's topic into a concise, actionable research plan."""
+    """Turn the latest request and prior conversation into a focused research plan."""
     topic = state.get("topic", "")
     history = state.get("messages", [])
     prompt = (
@@ -24,19 +24,22 @@ def planner_node(state: ResearchState) -> dict:
         f"Conversation: {history[-6:]}\nLatest research topic: {topic}"
     )
     response = _model().invoke(prompt)
-    plan = [line.strip(" -*0123456789.\t") for line in response.content.splitlines() if line.strip()]
+    content = str(response.content)
+    plan = [line.strip(" -*0123456789.\t") for line in content.splitlines() if line.strip()]
     return {"research_plan": plan[:5] or [topic]}
 
 
 def researcher_node(state: ResearchState) -> dict:
-    """Call both tools and collect evidence; tool failures are recorded, not raised."""
+    """Call both tools, count the attempt, and record tool failures without crashing."""
     queries = state.get("research_plan") or [state.get("topic", "")]
+    attempt = state.get("retry_count", 0)
     web_results: list[dict] = []
     document_results: list[dict] = []
     errors = list(state.get("errors", []))
 
-    # Use the first focused query for web search and all plan terms for local retrieval.
-    web = web_search_tool(queries[0])
+    # A retry broadens the web query rather than blindly repeating the exact same search.
+    web_query = queries[0] if attempt == 0 else f"additional evidence and alternative perspectives: {queries[0]}"
+    web = web_search_tool(web_query)
     web_results.extend(web.get("results", []))
     if web.get("error"):
         errors.append(web["error"])
@@ -46,20 +49,17 @@ def researcher_node(state: ResearchState) -> dict:
     if docs.get("error"):
         errors.append(docs["error"])
 
-    return {"search_results": web_results, "document_results": document_results, "errors": errors}
+    return {
+        "search_results": web_results,
+        "document_results": document_results,
+        "errors": errors,
+        "retry_count": attempt + 1,
+    }
 
 
 def analyst_node(state: ResearchState) -> dict:
-    """Assess evidence quality and decide whether another research pass is needed."""
-    web = state.get("search_results", [])
-    docs = state.get("document_results", [])
-    evidence = web + docs
-    retry_count = state.get("retry_count", 0)
-
-    if not evidence and retry_count < MAX_RESEARCH_RETRIES:
-        return {"evidence_sufficient": False, "retry_count": retry_count + 1,
-                "analysis": "No evidence was retrieved. A revised research attempt is needed."}
-
+    """Assess whether collected evidence is relevant and sufficient."""
+    evidence = state.get("search_results", []) + state.get("document_results", [])
     if not evidence:
         return {"evidence_sufficient": False, "analysis": "No external or local evidence was available."}
 
@@ -69,10 +69,10 @@ def analyst_node(state: ResearchState) -> dict:
         f"Topic: {state.get('topic', '')}\nEvidence: {evidence[:8]}"
     )
     assessment = str(_model().invoke(prompt).content)
-    sufficient = assessment.strip().upper().startswith("YES")
-    if not sufficient and retry_count < MAX_RESEARCH_RETRIES:
-        return {"evidence_sufficient": False, "retry_count": retry_count + 1, "analysis": assessment}
-    return {"evidence_sufficient": sufficient, "analysis": assessment}
+    return {
+        "evidence_sufficient": assessment.strip().upper().startswith("YES"),
+        "analysis": assessment,
+    }
 
 
 def responder_node(state: ResearchState) -> dict:
