@@ -122,3 +122,8 @@ Tool and routing tests use mocked external services and do not require API keys.
 3. Add streaming progress events and a FastAPI endpoint.
 4. Add richer evaluation datasets for answer relevance and citation coverage.
 5. Add deployment configuration and observability.
+
+
+## Conversation persistence
+
+The graph state uses an append reducer for `messages`, so each new user message is added to the existing thread history. The SQLite checkpointer stores graph snapshots. Reuse the same `thread_id` in the CLI to continue a conversation; use a different ID to isolate a new conversation.
